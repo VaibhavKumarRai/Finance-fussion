@@ -1,16 +1,20 @@
-from flask import Flask, render_template, request, jsonify, redirect, url_for
+from flask import Flask, render_template, request, jsonify, redirect, url_for, session, flash
 import sqlite3
 import yfinance as yf
 from datetime import datetime, timedelta
 from flask_cors import CORS
+from werkzeug.security import generate_password_hash, check_password_hash
 
+# APP CONFIG
 app = Flask(__name__)
+app.secret_key = "supersecretkey"
 CORS(app)
 
 DB_PATH = "transactions.db"
+USER_DB = "users.db"
 
-# ------------ DB SETUP ------------
-def init_db():
+#DB SETUP
+def init_transactions_db():
     with sqlite3.connect(DB_PATH) as conn:
         c = conn.cursor()
         c.execute("""
@@ -23,16 +27,40 @@ def init_db():
         """)
         conn.commit()
 
-def get_all_transactions():
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM transactions")
-    rows = cursor.fetchall()
+def init_users_db():
+    conn = sqlite3.connect(USER_DB)
+    c = conn.cursor()
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL,
+            email TEXT UNIQUE NOT NULL,
+            password TEXT NOT NULL
+        )
+    ''')
+    conn.commit()
     conn.close()
+
+init_transactions_db()
+init_users_db()
+
+#HELPERS
+def get_all_transactions():
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM transactions")
+        rows = cursor.fetchall()
     return rows
 
+def _safe_round(value, ndigits=2, default=0.0):
+    try:
+        if value is None:
+            return default
+        return round(float(value), ndigits)
+    except Exception:
+        return default
 
-# ------------ STOCKS CONFIG ------------
+# STOCKS CONFIG
 INDIAN_STOCKS = {
     'OLA':      {'symbol': 'OLA.NS',       'name': 'Ola Electric Mobility'},
     'VARDHMAN': {'symbol': 'VTL.NS',       'name': 'Vardhman Textiles'},
@@ -45,17 +73,7 @@ INDIAN_STOCKS = {
     'IRFC':     {'symbol': 'IRFC.NS',      'name': 'Indian Railway Finance Corp'}
 }
 
-# ------------ HELPERS ------------
-def _safe_round(value, ndigits=2, default=0.0):
-    try:
-        if value is None:
-            return default
-        return round(float(value), ndigits)
-    except Exception:
-        return default
-
 def get_stock_data(symbol: str):
-    """Fetch near real-time stock data using yfinance with safe fallbacks."""
     try:
         t = yf.Ticker(symbol)
 
@@ -140,7 +158,6 @@ def get_stock_data(symbol: str):
         return None
 
 def get_historical_data(symbol: str, period: str = '1mo'):
-     
     try:
         t = yf.Ticker(symbol)
         hist = t.history(period=period)
@@ -160,15 +177,139 @@ def get_historical_data(symbol: str, period: str = '1mo'):
     except Exception as e:
         print(f"[get_historical_data] Error for {symbol}: {e}")
         return []
+    
+    # ------------ CRYPTO DB CONFIG ------------
+CRYPTO_DB_PATH = "transactions.db" # Using the same DB file is fine
 
-# ------------ PAGES ------------
-@app.route('/')
+def init_crypto_db():
+    """Initializes the table for blockchain transactions."""
+    with sqlite3.connect(CRYPTO_DB_PATH) as conn:
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS blockchain_tx (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                from_address TEXT NOT NULL,
+                to_address TEXT NOT NULL,
+                amount REAL NOT NULL,
+                tx_hash TEXT NOT NULL UNIQUE,
+                timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.commit()
+
+        # CRYPTO API ROUTES
+
+@app.route('/api/transaction', methods=['POST'])
+def save_blockchain_transaction():
+    """Saves a new blockchain transaction from the frontend."""
+    data = request.get_json()
+    if not all(k in data for k in ['from_address', 'to_address', 'amount', 'tx_hash']):
+        return jsonify({'status': 'error', 'message': 'Missing data'}), 400
+
+    try:
+        with sqlite3.connect(CRYPTO_DB_PATH) as conn:
+            c = conn.cursor()
+            c.execute(
+                "INSERT INTO blockchain_tx (from_address, to_address, amount, tx_hash) VALUES (?, ?, ?, ?)",
+                (data['from_address'], data['to_address'], data['amount'], data['tx_hash'])
+            )
+            conn.commit()
+        return jsonify({'status': 'success', 'message': 'Transaction saved'})
+    except sqlite3.IntegrityError:
+     
+        return jsonify({'status': 'success', 'message': 'Transaction already exists'})
+    except Exception as e:
+        print(f"Error saving transaction: {e}")
+        return jsonify({'status': 'error', 'message': 'Server error'}), 500
+
+
+@app.route('/api/transactions/<address>', methods=['GET'])
+def get_blockchain_transactions(address):
+    """Fetches all transactions involving a specific address."""
+    try:
+        with sqlite3.connect(CRYPTO_DB_PATH) as conn:
+            conn.row_factory = sqlite3.Row
+            c = conn.cursor()
+            
+            c.execute(
+                "SELECT * FROM blockchain_tx WHERE from_address = ? OR to_address = ? ORDER BY timestamp DESC",
+                (address.lower(), address.lower())
+            )
+            rows = c.fetchall()
+           
+            transactions = [dict(row) for row in rows]
+        return jsonify(transactions)
+    except Exception as e:
+        print(f"Error fetching transactions for {address}: {e}")
+        return jsonify({'status': 'error', 'message': 'Could not fetch history'}), 500
+    
+
+
+#AUTH ROUTES
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        username = request.form["username"]
+        password = request.form["password"]
+
+        conn = sqlite3.connect(USER_DB)
+        c = conn.cursor()
+        c.execute("SELECT * FROM users WHERE username=?", (username,))
+        user = c.fetchone()
+        conn.close()
+
+        if user and check_password_hash(user[3], password):
+            session["user_id"] = user[0]
+            session["username"] = user[1]
+            return redirect(url_for("index"))
+        else:
+            flash("Invalid username or password", "danger")
+
+    return render_template("login.html")
+
+@app.route("/register", methods=["GET", "POST"])
+def register():
+    if request.method == "POST":
+        username = request.form["username"]
+        email = request.form["email"]
+        password = request.form["password"]
+        confirm_password = request.form["confirm_password"]
+
+        if password != confirm_password:
+            flash("Passwords do not match!", "danger")
+            return redirect(url_for("register"))
+
+        hashed_password = generate_password_hash(password)
+
+        try:
+            conn = sqlite3.connect(USER_DB)
+            c = conn.cursor()
+            c.execute("INSERT INTO users (username, email, password) VALUES (?, ?, ?)",
+                      (username, email, hashed_password))
+            conn.commit()
+            conn.close()
+            flash("Account created successfully! Please log in.", "success")
+            return redirect(url_for("login"))
+        except sqlite3.IntegrityError:
+            flash("Username or email already exists!", "danger")
+
+    return render_template("register.html")
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
+#PP ROUTES
+@app.route("/")
 def index():
+    if "user_id" not in session:
+        return redirect(url_for("login"))
     with sqlite3.connect(DB_PATH) as conn:
         c = conn.cursor()
         c.execute('SELECT * FROM transactions')
         transactions = c.fetchall()
-    return render_template('index.html', transactions=transactions)
+    return render_template('index.html', transactions=transactions, username=session["username"])
 
 @app.route('/yf')
 def YF():
@@ -181,13 +322,25 @@ def gst_calculator():
 @app.route('/emi')
 def emi():
     return render_template('emi.html')
+
 @app.route('/SIP_ca')
 def SIP_ca():
     return render_template('SIP_ca.html')
+@app.route('/ai_commander')
+def ai_commander():
+    return render_template('ai_commander.html')
 
-# ------------ TRANSACTIONS CRUD ------------
+@app.route('/transaction')
+def transaction():
+    return render_template('transaction.html')
+
+
+
+#TRANSACTIONS CRUD
 @app.route('/add', methods=['GET', 'POST'])
 def add_transaction():
+    if "user_id" not in session:
+        return redirect(url_for("login"))
     if request.method == 'POST':
         txn_type = request.form['type']
         amount = float(request.form['amount'])
@@ -205,6 +358,8 @@ def add_transaction():
 
 @app.route('/delete/<int:id>')
 def delete_transaction(id):
+    if "user_id" not in session:
+        return redirect(url_for("login"))
     with sqlite3.connect(DB_PATH) as conn:
         c = conn.cursor()
         c.execute('DELETE FROM transactions WHERE id = ?', (id,))
@@ -213,10 +368,12 @@ def delete_transaction(id):
 
 @app.route("/transaction-history")
 def transaction_history():
+    if "user_id" not in session:
+        return redirect(url_for("login"))
     transactions = get_all_transactions()
     return render_template("transaction_history.html", transactions=transactions)
 
-#STOCK APIs
+#STOCK APIS 
 @app.route('/api/stocks')
 def api_get_stocks():
     stocks_data = []
@@ -260,7 +417,6 @@ def api_get_volume_shockers():
 
 @app.route('/api/portfolio')
 def api_get_portfolio():
-    # demo stub
     return jsonify({
         'status': 'success',
         'data': {
@@ -307,7 +463,6 @@ def api_get_intraday(symbol):
             print(f"[api_get_intraday] Error for {sym}: {e}")
     return jsonify({'status': 'error', 'message': 'Could not fetch intraday data'}), 404
 
-# ------------ MAIN ------------
+#MAIN
 if __name__ == '__main__':
-    init_db()
     app.run(debug=True, port=5000)
